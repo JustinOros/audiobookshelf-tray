@@ -574,11 +574,16 @@ class Hardcover:
             queries.append((full, False))
         if title and title != full:
             queries.append((title, False))
+        first_isbn_hits = None
         for query, trusted in queries:
             hits = self.search(query)
-            found = pick_hit(hits, info, trusted)
+            if trusted:
+                first_isbn_hits = hits
+            found = pick_hit(hits, info, False)
             if found:
                 return found
+        if first_isbn_hits:
+            return first_isbn_hits[0]
         return None
 
     def user_book(self, book_id):
