@@ -329,7 +329,16 @@ class Api:
                 }
             )
         found.sort(key=lambda b: b["at"], reverse=True)
-        return found[:limit]
+        unique = []
+        seen = set()
+        for book in found:
+            key = (norm_text(book["title"]), norm_text(book["author"]))
+            if book["id"] in seen or (key[0] and key in seen):
+                continue
+            seen.add(book["id"])
+            seen.add(key)
+            unique.append(book)
+        return unique[:limit]
 
     def next_in_series(self, item_id):
         res = self.call("GET", f"/api/items/{item_id}")
@@ -3519,7 +3528,10 @@ class App:
             books = [b for b in self.api.recent_books() if b["id"] not in self.recent_hide]
             d = self.store.data
             current = d.get("item_id")
-            if current and all(b["id"] != current for b in books):
+            current_title = norm_text(self.ctl.now_title())
+            if current and all(
+                b["id"] != current and norm_text(b["title"]) != current_title for b in books
+            ):
                 books.insert(
                     0,
                     {
