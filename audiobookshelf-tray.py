@@ -3597,7 +3597,7 @@ class App:
             if ticks % 17 == 0 and self.ctl.status in ("playing", "paused"):
                 self.push_title()
                 self.discord_tick()
-            if ticks % 50 == 0:
+            if ticks == 3 or ticks % 50 == 0:
                 self.refresh_recent()
             if self.ctl.status != "loading":
                 self.frame = 0
