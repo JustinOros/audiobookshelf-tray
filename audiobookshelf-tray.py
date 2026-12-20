@@ -21,6 +21,8 @@ from pathlib import Path
 APP = "audiobookshelf-tray"
 VERSION = "1.0.0"
 SKIP_SECONDS = 30
+RECENT_LIMIT = 10
+RECENT_REFRESH_SECONDS = 300
 SAVE_INTERVAL = 5.0
 SYNC_INTERVAL = 15.0
 STALL_SECONDS = 15.0
@@ -310,6 +312,24 @@ class Api:
             "isbn": meta.get("isbn") or "",
             "asin": meta.get("asin") or "",
         }
+
+    def recent_books(self, limit=RECENT_LIMIT):
+        res = self.call("GET", "/api/me/items-in-progress")
+        found = []
+        for item in res.get("libraryItems") or []:
+            if item.get("recentEpisode") or not item.get("id"):
+                continue
+            meta = (item.get("media") or {}).get("metadata") or {}
+            found.append(
+                {
+                    "id": item["id"],
+                    "title": meta.get("title") or "",
+                    "author": meta.get("authorName") or "",
+                    "at": item.get("progressLastUpdate") or 0,
+                }
+            )
+        found.sort(key=lambda b: b["at"], reverse=True)
+        return found[:limit]
 
     def next_in_series(self, item_id):
         res = self.call("GET", f"/api/items/{item_id}")
@@ -1349,6 +1369,18 @@ class Controller:
         self.tick_at = now
         self.status = "playing"
         self._changed()
+
+    def switch_to(self, item_id, title="", author=""):
+        with self.lock:
+            if self.status == "loading":
+                return
+            if item_id == self.data.get("item_id") and self.session is not None:
+                if self.status == "paused":
+                    threading.Thread(target=self.resume, daemon=True).start()
+                return
+            if self.session is not None and self.status in ("playing", "paused"):
+                self._sync_async(force=True)
+        self.start_item(item_id, None, title, author)
 
     def skip(self, seconds):
         with self.lock:
@@ -2881,6 +2913,10 @@ class App:
             on_progress=self.hc_progress,
         )
         self.popup_proc = None
+        self.recent = []
+        self.recent_at = 0.0
+        self.recent_busy = False
+        self.recent_hide = set()
         self.media = MediaKeys(self.on_toggle, lambda: (self.ctl.status, self.ctl.now_title()))
         self.discord = DiscordPresence(lambda: self.store.data.get("discord_id", ""))
         theme = self.effective_theme()
@@ -2942,6 +2978,21 @@ class App:
                         self.on_goodreads,
                     ),
                 ),
+            ),
+            ps.MenuItem(
+                "Recent",
+                ps.Menu(
+                    *[
+                        ps.MenuItem(
+                            lambda item, i=i: self.recent_label(i),
+                            self.make_recent_action(i),
+                            checked=lambda item, i=i: self.recent_current(i),
+                            visible=lambda item, i=i: i < len(self.recent),
+                        )
+                        for i in range(RECENT_LIMIT)
+                    ]
+                ),
+                visible=lambda item: bool(self.recent),
             ),
             ps.MenuItem(
                 "Play Next in Series",
@@ -3069,6 +3120,7 @@ class App:
             self.dialog_lock.release()
 
     def show_popup(self, item_id, title, author, force=False):
+        self.refresh_recent(force=True)
         if not force and not self.store.data.get("notifications", True):
             return
         threading.Thread(
@@ -3139,6 +3191,9 @@ class App:
         self.notify("Goodreads linked. Finished books will open on Goodreads")
 
     def on_finished(self, item_id, title, author):
+        self.recent_hide.add(item_id)
+        self.recent = [b for b in self.recent if b["id"] != item_id]
+        threading.Timer(8.0, self.refresh_recent, kwargs={"force": True}).start()
         if self.store.data.get("goodreads"):
             threading.Thread(
                 target=self.open_goodreads, args=(item_id, title, author), daemon=True
@@ -3422,6 +3477,69 @@ class App:
         except Exception:
             log.exception("could not open the browser")
 
+    def recent_label(self, index):
+        try:
+            book = self.recent[index]
+        except IndexError:
+            return ""
+        text = book["title"] or "Untitled"
+        return text if len(text) <= 60 else text[:57] + "..."
+
+    def recent_current(self, index):
+        try:
+            return self.recent[index]["id"] == self.store.data.get("item_id")
+        except IndexError:
+            return False
+
+    def make_recent_action(self, index):
+        def action(icon=None, item=None):
+            try:
+                book = self.recent[index]
+            except IndexError:
+                return
+            threading.Thread(
+                target=self.ctl.switch_to,
+                args=(book["id"], book["title"], book["author"]),
+                daemon=True,
+            ).start()
+
+        return action
+
+    def refresh_recent(self, force=False):
+        if not self.signed_in():
+            return
+        now = time.time()
+        if self.recent_busy or (not force and now - self.recent_at < RECENT_REFRESH_SECONDS):
+            return
+        self.recent_busy = True
+        threading.Thread(target=self.recent_worker, daemon=True).start()
+
+    def recent_worker(self):
+        try:
+            books = [b for b in self.api.recent_books() if b["id"] not in self.recent_hide]
+            d = self.store.data
+            current = d.get("item_id")
+            if current and all(b["id"] != current for b in books):
+                books.insert(
+                    0,
+                    {
+                        "id": current,
+                        "title": self.ctl.now_title(),
+                        "author": d.get("author", ""),
+                        "at": time.time(),
+                    },
+                )
+            self.recent = books[:RECENT_LIMIT]
+            self.recent_at = time.time()
+            self.push_title()
+        except (AuthError, ApiError) as exc:
+            log.info("recent books unavailable: %s", exc)
+            self.recent_at = time.time()
+        except Exception:
+            log.exception("recent refresh failed")
+        finally:
+            self.recent_busy = False
+
     def make_speed_action(self, value):
         def action(icon=None, item=None):
             self.ctl.set_speed(value)
@@ -3467,6 +3585,8 @@ class App:
             if ticks % 17 == 0 and self.ctl.status in ("playing", "paused"):
                 self.push_title()
                 self.discord_tick()
+            if ticks % 50 == 0:
+                self.refresh_recent()
             if self.ctl.status != "loading":
                 self.frame = 0
                 continue
@@ -3551,6 +3671,8 @@ class App:
 
     def on_sign_out(self, icon=None, item=None):
         if self.signed_in():
+            self.recent = []
+            self.recent_hide = set()
             self.ctl.sign_out()
         else:
             threading.Thread(target=self.ctl.ensure_ready, daemon=True).start()
